@@ -1,5 +1,10 @@
+from contextvars import ContextVar
+
 from requests import Session
 from requests.auth import AuthBase
+
+
+_recovery_token = ContextVar("_recovery_token", default=(None, None))
 
 
 class RecoverableAuth(AuthBase):
@@ -25,10 +30,25 @@ class RecoverableAuth(AuthBase):
 
     @property
     def token(self):
+        owner, renewed = _recovery_token.get()
+        if owner is self:
+            return renewed
+
         if value := self._token():
             return value
 
+        return self._renew_token()
+
+    def _renew_token(self):
         return self._token(*self.renew())
+
+    def _reauthorize(self, req):
+        # Give authorize overrides the renewed value even if it expires immediately.
+        marker = _recovery_token.set((self, self._renew_token()))
+        try:
+            return self.authorize(req)
+        finally:
+            _recovery_token.reset(marker)
 
     @token.setter
     def token(self, values):
@@ -73,6 +93,6 @@ class RecoverableAuth(AuthBase):
         session.mount(recovery_request["url"], response.connection)
 
         # Run the recovered request with no recovery from a new 401.
-        recovery_response = session.request(**recovery_request, auth=self.authorize, **kwargs)
+        recovery_response = session.request(**recovery_request, auth=self._reauthorize, **kwargs)
         recovery_response.raise_for_status()
         return recovery_response

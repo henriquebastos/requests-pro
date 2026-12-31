@@ -47,32 +47,64 @@ class TestRecoverableAuth:
 
     @freeze_time(NOW)
     def test_auth_recover_from_undetected_expired_token(self, auth, responses):
-        # First renew is due to auth without token.
-        auth.token = ("EXPIRED", -1)
-        # Then we try a GET and force a 401 as if the token expiration was not detected.
+        auth.token = ("OLD", 60)
         responses.add("GET", "https://h/first", status=401)
-        # The 401 will trigger auth.handle_401 that will renew the token once more
-        # The auth.handle_401 will then retry the failed request.
         responses.add("GET", "https://h/first", status=200)
 
-        r = requests.get("https://h/first", auth=auth)
+        with patch.object(auth, "renew", return_value=("NEW", 60)) as renew:
+            r = requests.get("https://h/first", auth=auth)
 
-        assert auth.stored_token == "TOKEN"  # Checking without triggering renewal.
-        assert len(responses.calls) == 2
+        assert [c.request.headers["Authorization"] for c in responses.calls] == [
+            "Bearer OLD",
+            "Bearer NEW",
+        ]
+        renew.assert_called_once_with()
+        assert auth.stored_token == "NEW"
         assert r.status_code == 200
 
     @freeze_time(NOW)
     def test_auth_dont_recover_twice(self, auth, responses):
-        # First renew is due to auth without token.
-        auth.token = ("EXPIRED1", -1)
-        # Then we try a GET and force a 401 as if the token expiration was not detected.
+        auth.token = ("OLD", 60)
         responses.add("GET", "https://h/first", status=401)
-        # The 401 will trigger auth.handle_401 that will renew the token once more
-        patch.object(auth, "renew", return_value=("EXPIRED2", -1))
-        # The auth.handle_401 will then retry the failed request.
         responses.add("GET", "https://h/first", status=401, json={"Message": "No Token"})
 
-        with pytest.raises(HTTPError, match="401"):
+        with (
+            patch.object(auth, "renew", return_value=("NEW", 60)) as renew,
+            pytest.raises(HTTPError, match="401"),
+        ):
             requests.get("https://h/first", auth=auth)
 
+        renew.assert_called_once_with()
         assert len(responses.calls) == 2
+
+    @freeze_time(NOW)
+    def test_auth_does_not_renew_on_403(self, auth, responses):
+        auth.token = ("OLD", 60)
+        responses.add("GET", "https://h/first", status=403)
+
+        with patch.object(auth, "renew") as renew:
+            r = requests.get("https://h/first", auth=auth)
+
+        renew.assert_not_called()
+        assert len(responses.calls) == 1
+        assert r.status_code == 403
+
+    @freeze_time(NOW)
+    def test_recovery_uses_custom_authorization_even_with_zero_ttl(self, responses):
+        class CustomAuth(SampleAuth):
+            def authorize(self, req):
+                req.headers["Token"] = self.token
+                return req
+
+        auth = CustomAuth(TokenStore.in_memory())
+        auth.token = ("OLD", 60)
+        responses.add("GET", "https://h/first", status=401)
+        responses.add("GET", "https://h/first", status=200)
+
+        with patch.object(auth, "renew", return_value=("NEW", 0)) as renew:
+            requests.get("https://h/first", auth=auth)
+
+        renew.assert_called_once_with()
+        assert [c.request.headers["Token"] for c in responses.calls] == ["OLD", "NEW"]
+        assert auth.stored_token is None
+        assert auth.token == "TOKEN"
